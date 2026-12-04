@@ -11,6 +11,8 @@ import cv2
 import numpy as np
 
 from .visual_types import Evidence
+from .document_content import validate_content
+from .diagnostics import measure
 
 
 @dataclass
@@ -129,14 +131,17 @@ def length_evidence(line, appearance, widths, short_side):
 def joined_stroke(first, second, tolerance):
     """Propose a union on the same physical track, never across parallel marks."""
     start, _, length, direction = line_geometry(first)
-    a, b, _, other_direction = line_geometry(second)
+    a, b, other_length, other_direction = line_geometry(second)
     if abs(float(direction @ other_direction)) < np.cos(np.deg2rad(4)):
         return None
     normal = np.array([-direction[1], direction[0]])
     if max(abs(float((a-start) @ normal)), abs(float((b-start) @ normal))) > tolerance:
         return None
     low, high = sorted([float((a-start) @ direction), float((b-start) @ direction)])
-    if max(0., low-length, -high) > 12:
+    # Candidate fragmentation can grow with scan scale. This only proposes a
+    # union: detect_strokes remeasures its contrast, support and gaps on original
+    # pixels before accepting it. Parallel tracks are never joined.
+    if max(0., low-length, -high) > max(12., min(40., .04*(length+other_length))):
         return None
     return np.concatenate([start+min(0., low)*direction, start+max(length, high)*direction])
 
@@ -184,13 +189,22 @@ def repeated_patterns(lines, distance_limit):
 
 
 class OpenCVCrossOutDetector:
-    release_id = "opencv-crossout-v3"
+    release_id = "opencv-crossout-v6"
     # Bound expensive native operations and diagnostic payloads before looping.
     max_side = 1600
     max_lines = 512
     max_contours = 2000
 
     def detect(self, image, deadline):
+        with measure("cross_out_candidates"):
+            result = self.detect_strokes(image, deadline)
+        if result.detections:
+            with measure("document_content"):
+                return validate_content(image, result, lambda: check_deadline(deadline))
+        return result
+
+    def detect_strokes(self, image, deadline):
+        """Candidate geometry only; detect() additionally requires document content."""
         check_deadline(deadline)
         if (not isinstance(image, np.ndarray) or image.dtype != np.uint8 or
                 image.ndim != 3 or image.shape[2] != 3 or image.size == 0):
@@ -253,9 +267,19 @@ class OpenCVCrossOutDetector:
         plausible = []
         rejected = {"weak/background lines": 0, "frame/graphic edges": 0}
         tolerance = max(6., .008*min(h, w))
+        appearances = {}
+        def appearance(line):
+            forward = tuple(float(value) for value in line)
+            key = min(forward, forward[2:]+forward[:2])
+            if key not in appearances:
+                value = stroke_appearance(gray, line)
+                if len(appearances) < 4096:
+                    appearances[key] = value
+                return value
+            return appearances[key]
         for line, source in sorted(candidates, key=lambda item: -line_geometry(item[0])[2]):
             check_deadline(deadline)
-            contrast, support, gap = stroke_appearance(gray, line)
+            contrast, support, gap = appearance(line)
             if contrast < 20 or support < .35:
                 rejected["weak/background lines"] += 1
                 continue
@@ -271,14 +295,14 @@ class OpenCVCrossOutDetector:
             return (-int(strong), -line_geometry(item[0])[2])
 
         unique = []
-        for line, sources, appearance in sorted(plausible, key=priority):
+        for line, sources, measured in sorted(plausible, key=priority):
             check_deadline(deadline)
             consolidated = False
             for index, (previous, previous_sources, previous_appearance) in enumerate(unique):
                 union = joined_stroke(previous, line, tolerance)
                 if union is None:
                     continue
-                union_appearance = stroke_appearance(gray, union)
+                union_appearance = appearance(union)
                 # Never bridge blank gaps or replace clear evidence with a weak
                 # extension. All union evidence is measured on original pixels.
                 if (union_appearance[0] >= 45 and union_appearance[1] >= max(.8, previous_appearance[1]-.03)
@@ -291,7 +315,7 @@ class OpenCVCrossOutDetector:
                     consolidated = True
                     break
             if not consolidated:
-                unique.append((line, sources, appearance))
+                unique.append((line, sources, measured))
             if len(unique) > self.max_lines:
                 return CrossOutResult(Evidence.UNCERTAIN, [], ["Too many plausible stroke candidates remain after filtering; inspection is incomplete."])
         evidence = []

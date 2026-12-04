@@ -27,8 +27,8 @@ async function freePort() { const s=net.createServer(); s.listen(0,'127.0.0.1');
   const saveAccounts=()=>fs.writeFileSync(path.join(runtime,'accounts.json'),JSON.stringify(accounts)); saveAccounts();
   const png=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aN1cAAAAASUVORK5CYII=','base64');
   const ocrCalls=[], rpaCalls=[]; let rejectRpa=false;
-  const fakeResult={verified:true,status:'MANUAL_REVIEW',message:'Synthetic verification outcome.',extracted_name:'SAMPLE CUSTOMER',extracted_document_number:'900101-10-1234'};
-  let crossOutFixture=false;
+  const fakeResult={verified:true,status:'VERIFIED',message:'Synthetic verification outcome.',extracted_name:'SAMPLE CUSTOMER',extracted_document_number:'900101-10-1234'};
+  let crossOutFixture=false, signatureFixture=false, approvalFixture=false;
   const server=http.createServer((req,res)=>{ let chunks=[]; req.on('data',b=>chunks.push(b)); req.on('end',()=>{
     const body=Buffer.concat(chunks).toString();
     if(req.url==='/rpa') {rpaCalls.push({headers:req.headers,body:JSON.parse(body)});res.writeHead(rejectRpa?503:204);res.end();return;}
@@ -37,8 +37,10 @@ async function freePort() { const s=net.createServer(); s.listen(0,'127.0.0.1');
     if(req.headers['x-ocr-diagnostics']==='1') response.diagnostics={checks:{name:{state:'present',reason:'Synthetic text'},cross_out:{state:'present',reason:'Synthetic detector'},customer_signature:{state:'present',reason:'Synthetic reference exclusions'},embedded_signature:{state:'absent',reason:'No embedded candidate'},cidb_wording:{state:'absent',reason:'Not required'}},pages:[{page:1,width:1,height:1,preview:'data:image/png;base64,'+png.toString('base64'),visual_state:'checked',reference_state:'matched',detections:[],reference_regions:[],ocr_lines:[{text:'SAMPLE CUSTOMER',confidence:.99}]}],pages_checked:1,processing_ms:10,model:{release_id:'synthetic'}};
     if(crossOutFixture && response.diagnostics) {
       response.verified=false;
+      response.status='MANUAL_REVIEW';
       response.message='Signature verification is not implemented in the OpenCV cross-out stage.';
-      response.diagnostics.model={release_id:'opencv-crossout-v3',method:'opencv_crossout'};
+      response.diagnostics.model={release_id:'opencv-crossout-v5',method:'opencv_crossout'};
+      response.diagnostics.timings_ms={paddleocr_inference:120,cross_out_candidates:15,document_content:4,evidence_previews:1};
       response.diagnostics.checks.customer_signature={state:'not_checked',reason:response.message};
       response.diagnostics.checks.embedded_signature={state:'not_checked',reason:'Reference matching is not run in this stage.'};
       Object.assign(response.diagnostics.pages[0],{reference_state:'not_checked',visual_reason:response.message,
@@ -47,6 +49,28 @@ async function freePort() { const s=net.createServer(); s.listen(0,'127.0.0.1');
                     {label:'cross_out',state:'uncertain',method:'hough',box:[0,0,1,1],line:[0,0,1,0],reason:'Possible printed rule.'},
                     ...Array.from({length:10},()=>({label:'cross_out',state:'uncertain',method:'hough',display:false,box:[0,0,1,1],line:[0,0,1,0],reason:'Filtered background candidate.'})),
                     ...Array.from({length:6},()=>({label:'cross_out',state:'uncertain',method:'hough',display:true,box:[0,0,1,1],line:[0,0,1,1],reason:'Additional candidate for display-cap test.'}))]});
+    }
+    if(signatureFixture && response.diagnostics) {
+      response.verified=false;
+      response.message='Experimental signature release; automatic approval held.';
+      Object.assign(response.diagnostics.model,{signature_release_id:'opencv-external-signature-v2',approval_ready:false});
+      response.diagnostics.checks.customer_signature={state:'uncertain',reason:'Reference coverage is incomplete.'};
+      response.diagnostics.checks.embedded_signature={state:'informational',reason:'Embedded-signature presence is not required. Marks inside the ID are excluded.'};
+      Object.assign(response.diagnostics.pages[0],{reference_state:'uncertain',signature_reasons:['Reference coverage is incomplete.']});
+      Object.assign(response.diagnostics.pages[0],{
+        signature_layout:{state:'supported',id_reference_state:'not_configured',fixed_coordinates:false,signature_shape_matching:false},
+        signature_document_regions:[{source:'geometry',polygon:[[0,0],[.4,0],[.4,.4],[0,.4]]}],
+        signature_areas:[{box:[.5,.5,1,1],basis:'candidate_context',display:true,reason:'Location alone is not signature evidence.'},
+          {box:[0,.5,1,1],basis:'outside_document_exclusions',display:false,reason:'Search space only.'}]});
+      response.diagnostics.pages[0].detections.push(
+        {label:'customer_signature',state:'uncertain',method:'external_ink',display:true,box:[0,0,1,1],reason:'External pen-like ink; origin uncertain.'},
+        {label:'embedded_signature',state:'present',method:'aligned_reference_comparison',display:true,box:[0,0,1,1],reason:'Printed reference signature excluded.'});
+      if(approvalFixture) {
+        response.verified=true;response.status='VERIFIED';response.message='All mandatory checks passed.';
+        response.diagnostics.model.approval_ready=true;
+        response.diagnostics.checks.customer_signature={state:'present',reason:'External signature established.'};
+        response.diagnostics.checks.visual_release={state:'approved',reason:'All mandatory checks are required.'};
+      }
     }
     res.writeHead(200,{'Content-Type':'application/json'});res.end(JSON.stringify(response));
   });});
@@ -89,7 +113,7 @@ async function freePort() { const s=net.createServer(); s.listen(0,'127.0.0.1');
     assert.equal(rpaCalls[0].headers['x-ocr-result-type'],'identity-extraction-v1');assert.equal(rpaCalls[0].headers['x-correlation-id'],'request-001');assert.equal(rpaCalls[0].headers['x-api-key'],'private-rpa-key');assert.match(rpaCalls[0].headers['idempotency-key'],/^ocr-[a-f0-9]{64}$/);
     rejectRpa=true;result=await request('/api/ocr/verify-document',{method:'POST',body:production,headers:{'X-API-Key':'inbound-key','X-Correlation-ID':'request-001'}});assert.deepEqual(JSON.parse(result.text),fakeResult);assert.equal(rpaCalls[1].headers['idempotency-key'],rpaCalls[0].headers['idempotency-key']);
     // Expose only synthetic fixtures for optional browser checks in the same run.
-    if(process.argv.includes('--browser')) await require('./ocr-testing-browser.cjs')({origin,runtime,png,port:await freePort(),cookie,token,selectCrossOutFixture:()=>{crossOutFixture=true;}});
+    if(process.argv.includes('--browser')) await require('./ocr-testing-browser.cjs')({origin,runtime,png,port:await freePort(),cookie,token,selectCrossOutFixture:()=>{crossOutFixture=true;},selectSignatureFixture:(approve=false)=>{signatureFixture=true;approvalFixture=approve;}});
     console.log('Portal HTTP: authentication, role revocation, CSRF, five upload modes, real cURL forwarding, zero testing writes/callbacks, three-field RPA delivery and failure isolation passed.');
   } finally {if(app && app.exitCode === null){app.kill();await once(app,'exit').catch(()=>{});}await new Promise(resolve=>server.close(resolve));}
 })().catch(error=>{console.error(error);process.exitCode=1;});

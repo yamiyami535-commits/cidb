@@ -1,15 +1,11 @@
 \
-from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
 from paddleocr import PaddleOCR
-
-
-@dataclass
-class OCRLine:
-    text: str
-    confidence: float
+from .ocr_layout import OCRLine, read_lines
+from .diagnostics import measure
+from .config import settings
 
 
 class OCRService:
@@ -21,10 +17,11 @@ class OCRService:
             use_doc_orientation_classify=True,
             use_doc_unwarping=True,
             use_textline_orientation=True,
-            # PaddleOCR's CPU oneDNN path currently fails on the local Paddle
-            # runtime for some PIR attributes. Standard CPU kernels preserve
-            # OCR behavior and keep the service runnable on Windows.
-            enable_mkldnn=False,
+            # Use the tested full-precision CPU kernels. Disabling oneDNN for
+            # every model made detection/recognition dominate request latency.
+            # No retries, model substitutions or skipped stages on errors.
+            enable_mkldnn=settings.ocr_enable_mkldnn,
+            cpu_threads=settings.ocr_cpu_threads,
         )
 
     @staticmethod
@@ -53,24 +50,25 @@ class OCRService:
 
         return {}
 
-    def recognize(self, image: np.ndarray) -> list[OCRLine]:
-        results = self.engine.predict(image)
+    def recognize(self, image: np.ndarray, *, document_layout=False) -> list[OCRLine]:
+        with measure("paddleocr_inference"):
+            results = list(self.engine.predict(image))
         lines: list[OCRLine] = []
 
         for result in results:
-            data = self._as_dict(result)
-            payload = data.get("res", data)
-
-            texts = payload.get("rec_texts", []) or []
-            scores = payload.get("rec_scores", []) or []
-
-            for index, raw_text in enumerate(texts):
-                text = str(raw_text).strip()
-                if not text:
-                    continue
-
-                score = float(scores[index]) if index < len(scores) else 0.0
-                lines.append(OCRLine(text=text, confidence=score))
+            with measure("ocr_layout"):
+                data = self._as_dict(result)
+                payload = data.get("res", data)
+                recognized = read_lines(payload)
+                if document_layout:
+                    from .mykad_page import group_page
+                    # One input image is one OCR frame. Never merge card groups
+                    # from separate coordinate systems into a one-page result.
+                    if len(results) != 1:
+                        from .mykad_page import PageLines
+                        return PageLines(reason='Multiple OCR frames cannot establish a single-page layout.')
+                    return group_page(payload, recognized)
+                lines.extend(recognized)
 
         return lines
 

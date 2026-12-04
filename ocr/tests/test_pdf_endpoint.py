@@ -11,6 +11,7 @@ from endpoint_support import main
 from app.models import OCRLine, QualityResult, VerificationResponse
 from app.pdf_input import PdfInputError
 from app.visual_types import Evidence, VisualResult
+from app.mykad_page import PageLines
 
 
 def lines(*texts):
@@ -50,9 +51,12 @@ class EndpointTests(unittest.TestCase):
             page_count = 2 if route == "pdf2" else 1
             outputs = [FRONT, BACK] if page_count == 2 else [FRONT]
         result = VisualResult(*state, pages if pages is not None else page_count)
+        outputs = ocr if ocr is not None else outputs
+        if route == 'pdf1':
+            outputs = [PageLines(output, [output], 'Test card layout.') for output in outputs]
         with (
             patch.object(main.settings, "api_key", ""),
-            patch.object(main, "run_ocr", side_effect=ocr if ocr is not None else outputs),
+            patch.object(main, "run_ocr", side_effect=outputs),
             patch.object(main, "check_image_quality", return_value=QUALITY),
             patch.object(main, "render_pdf_pages", return_value=[PNG] * page_count),
             patch.object(main.visual_service, "inspect", side_effect=RuntimeError("test") if raises else None, return_value=result) as inspect,
@@ -76,6 +80,7 @@ class EndpointTests(unittest.TestCase):
                     self.assertEqual(response.status_code, 200)
                     body = response.json()
                     self.assertEqual(body["verified"], expected_status is None)
+                    self.assertEqual(body['status'], expected_status or 'VERIFIED')
                     self.assertEqual(body["extracted_name"], "SAMPLE CUSTOMER")
                     self.assertEqual(body["extracted_document_number"],
                                      "A12345678" if route == "passport" else "900101-10-1234")

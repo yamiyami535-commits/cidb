@@ -33,7 +33,9 @@ def front_strokes():
 
 class CompactStrokeTests(unittest.TestCase):
     def detect(self, image):
-        return OpenCVCrossOutDetector().detect(image, monotonic()+10)
+        # v3 tested geometry on white pages. v4 additionally gates content;
+        # preserve these as explicit candidate-only regressions.
+        return OpenCVCrossOutDetector().detect_strokes(image, monotonic()+10)
 
     def test_reported_metrics_need_shape_and_direction_evidence_not_just_high_contrast(self):
         line = [103, 114, 202, 14]
@@ -110,7 +112,7 @@ class CompactStrokeTests(unittest.TestCase):
     def test_compact_cross_out_does_not_supply_a_signature_pass(self):
         service = VisualValidationService(Settings(visual_backend='opencv_crossout'))
         result = service.inspect([front_strokes(), blank()])
-        self.assertEqual(result.cross_out, Evidence.PRESENT)
+        self.assertEqual(result.cross_out, Evidence.UNCERTAIN)
         self.assertEqual(result.pages_checked, 2)
         self.assertEqual(result.signature, Evidence.UNCERTAIN)
 
@@ -125,8 +127,8 @@ class CompactStrokeTests(unittest.TestCase):
                 headers={'X-OCR-Diagnostics':'1'}).json()
         self.assertFalse(body['verified'])
         self.assertEqual(body['status'], 'MANUAL_REVIEW')
-        self.assertEqual(body['diagnostics']['checks']['cross_out']['state'], 'present')
-        self.assertEqual(body['diagnostics']['checks']['customer_signature']['state'], 'not_checked')
+        self.assertEqual(body['diagnostics']['checks']['cross_out']['state'], 'uncertain')
+        self.assertEqual(body['diagnostics']['checks']['customer_signature']['state'], 'uncertain')
 
 
 if __name__ == '__main__':

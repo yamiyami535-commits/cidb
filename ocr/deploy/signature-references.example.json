@@ -1,0 +1,18 @@
+{
+  "format_version": 1,
+  "release_id": "replace-with-reviewed-reference-library-version",
+  "references": [
+    {
+      "kind": "mykad_front",
+      "image": "references/mykad-front-clean.png",
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "embedded_signatures": []
+    },
+    {
+      "kind": "mykad_back",
+      "image": "references/mykad-back-clean.png",
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "embedded_signatures": [[0.3, 0.4, 0.7, 0.6]]
+    }
+  ]
+}

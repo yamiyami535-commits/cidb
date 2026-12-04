@@ -1,11 +1,15 @@
 # OpenCV cross-out testing — stage one
 
 This optional backend detects cross-out stroke evidence in submitted images.
-It does **not** implement customer-signature detection, embedded-signature
-detection, reference matching or document-layout localisation. Every overall
-verification remains `verified=false`, including when a cross-out is present.
-PaddleOCR, identity extraction, document/quality checks, receiving APIs, database
-handling and RPA integrations are unchanged. No model download or reference
+The v6 cross-out detector now runs alongside the
+[external-signature module](OPENCV_SIGNATURES.md), which uses a separate clean-ID
+reference library. Geometric document boundaries support the content-crossing
+check. Since December 4, overall verification can approve only when every
+mandatory check passes, including external signature and full exclusion coverage.
+The historical stage-one results below predate this approval-policy change.
+PaddleOCR models, NRIC extraction, mandatory document/quality gates, receiving APIs, database
+handling and RPA integrations are unchanged. Name spacing and CPU execution
+settings are described in [OCR_LAYOUT_PROFILE.md](OCR_LAYOUT_PROFILE.md). No model download or reference
 package is required for this stage; OpenCV and NumPy are existing dependencies.
 
 ## Start locally
@@ -30,13 +34,26 @@ or RPA callbacks are added. Use a separate OCR test instance if production
 requests must continue using a different visual backend.
 
 `GET http://127.0.0.1:8001/health` confirms the process is reachable, not detection
-accuracy. An otherwise eligible upload should show `opencv-crossout-v3` as the
+accuracy. An otherwise eligible upload should show `opencv-crossout-v5` as the
 visual method. Earlier OCR/document/quality failures still stop visual checking
 and show `not_checked`; the testing page does not bypass those gates.
 
 ## What the detector checks
 
 - Processes each original decoded page before service-generated watermarks.
+- v5 proposes document surfaces using Lab distance from a measured uniform
+  paper background, removing thin annotation branches before closing surface
+  holes. Surface and edge proposals share the area/aspect/convexity checks;
+  surface proposals additionally require observed interior support. This fixes
+  pale fragmented boundaries without substituting the page or a bounding box
+  for a document. Unknown backgrounds still need supported closed edges.
+- v4 additionally requires intersection with a geometric document interior and
+  independent visual content beside the stroke. Candidate ink is removed from
+  the supporting image before finding boundaries/content. Margin-only marks,
+  marks over a blank card and unknown boundaries remain unconfirmed. This is
+  not an ID-template/authenticity classifier; tight crops and unusual layouts
+  may be withheld. Reference matching and external-signature inspection now run
+  separately; they do not alter this cross-out gate.
 - Uses local thresholding, morphological closing, probabilistic Hough lines and
   elongated contours; merges duplicate stroke candidates.
 - Assesses stroke length, contrast and continuity. CIDB OCR text is never an
@@ -65,6 +82,9 @@ and show `not_checked`; the testing page does not bypass those gates.
   parallel fragments of lettering. Nonparallel endpoint junctions (such as a
   printed chevron) and broad/branching profiles remain uncertain. Centre
   intersections of an X are not treated as endpoint junctions.
+- Identical segment profiles are cached within each detection call (bounded,
+  no retained documents). This removes repeated measurement without changing
+  thresholds, OCR models or the pixels used for evidence.
 - Limits remaining candidate/contour counts and checks the existing visual deadline.
   Errors or timeouts cannot be hidden by a positive result on another page.
 - Reports original-pixel stroke endpoints/boxes, rule measurements and reasons.
@@ -87,10 +107,10 @@ unchanged. The same image algorithm runs on existing PDF-rendered pages.
 | Absent | `INVALID_DOCUMENT`, `verified=false` |
 | Error/timeout | `INTERNAL_ERROR`, `verified=false` |
 
-Both signature checks display **Not checked**. There is no new signature
-classifier and no assumption that a printed signature is customer-added.
-This stage cannot approve documents even if an uploaded page contains a genuine
-customer signature. Existing response fields/status handling remain unchanged;
+Signature checks now display their experimental evidence and reference state;
+missing references mean uncertainty. Printed ID signatures cannot count as
+customer-added. This release cannot approve documents even if an uploaded page
+contains a genuine customer signature. Existing response fields/status handling remain unchanged;
 additional evidence is confined to the existing opt-in diagnostics object.
 
 ## Tests and limitations
@@ -117,12 +137,14 @@ and response contracts, and withheld approval. OCR text is mocked in endpoint
 tests; the new OpenCV detector and PDF rendering are real. The browser fixture
 uses synthetic OCR responses and isolated database/RPA substitutes.
 
-These tests are **not real-document accuracy validation**. Diagonal printed
+These synthetic fixtures are **not real-document accuracy validation**. The v5
+local MyKad replay is documented separately in OCR_LAYOUT_PROFILE.md. Diagonal printed
 graphics can resemble cross-outs; short, faint, curved, crowded or heavily
 compressed strokes may be missed. Candidate absence means the rules found no
 qualifying stroke, not proof that no mark exists. Genuine horizontal/vertical
-marks currently remain uncertain. No reference assets are required now because
-layout and embedded-signature identification are deliberately deferred.
+marks currently remain uncertain. Cross-out detection requires no reference
+assets; the separate signature module does require clean ID references to
+establish signature-origin evidence.
 Evaluate real approved samples in the testing page before selecting thresholds
 or expanding the supported visual appearances. Runtime uploads are not retained
 or collected as a dataset by this implementation.
@@ -133,3 +155,8 @@ width measurements or original pixels. Width tests and graphic/crest-like
 patterns are synthetic. Re-upload the original document to assess real results.
 An isolated printed diagonal can still be indistinguishable from an added mark;
 reference-based origin checks and signature detection remain unimplemented.
+
+The older white-page fixtures now explicitly test candidate geometry via
+`detect_strokes()`. Runtime `detect()` always also applies the v4 content gate;
+separate tests require plain diagonals without a document to stay uncertain.
+See [name layout and timing](OCR_LAYOUT_PROFILE.md) for the v4 profiling flow.

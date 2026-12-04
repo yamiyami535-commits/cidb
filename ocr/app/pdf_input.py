@@ -16,7 +16,7 @@ def render_pdf_pages(file_bytes: bytes) -> list[bytes]:
         document = pdfium.PdfDocument(file_bytes)
         if len(document) not in (1, 2):
             raise PdfInputError(
-                "A PDF must contain one cancellation-form page or two MyKad pages."
+                "A PDF must contain one or two pages. MyKad front and back may share one page."
             )
 
         rendered_pages: list[bytes] = []

@@ -163,6 +163,12 @@ def _mykad_name_block(lines, texts, start):
 
 def extract_name_value(lines, document_type="mykad"):
     texts = readable_text(lines)
+    # Optional pixel-supported spaces affect name interpretation only. Raw OCR
+    # remains the input to NRIC/passport-number extraction and other consumers.
+    for index, line in enumerate(lines):
+        spaced = getattr(line, "name_text", None)
+        if spaced and spaced.replace(" ", "").upper() == texts[index].replace(" ", ""):
+            texts[index] = spaced.upper()
     full, surnames, given, mrz_names = [], [], [], []
     for index, text in enumerate(texts):
         for label, bucket in ((FULL_NAME, full), (SURNAME, surnames), (GIVEN_NAMES, given)):

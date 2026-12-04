@@ -11,12 +11,13 @@ from PIL import Image
 
 from app.config import Settings
 from app.models import OCRLine
-from app.cross_out_detection import OpenCVCrossOutDetector
+from app.cross_out_detection import OpenCVCrossOutDetector, stroke_appearance
 from app.diagnostics import Diagnostics, current
 from app.visual_types import Evidence
 from app.visual_validation import VisualValidationService
 from endpoint_support import main
 from test_pdf_endpoint import FRONT, BACK, QUALITY
+from content_fixtures import document
 
 
 def page():
@@ -48,7 +49,9 @@ def dense_card(with_strokes=True):
 
 class CrossOutDetectionTests(unittest.TestCase):
     def detect(self, image):
-        return OpenCVCrossOutDetector().detect(image, monotonic()+10)
+        # These pre-v4 fixtures isolate candidate geometry. Content gating has
+        # separate full-detector regressions in test_content_layout.py.
+        return OpenCVCrossOutDetector().detect_strokes(image, monotonic()+10)
 
     def test_plain_lines_with_or_without_wording_and_multiple_strokes(self):
         for wording in (False, True):
@@ -103,8 +106,10 @@ class CrossOutDetectionTests(unittest.TestCase):
 
     def test_duplicate_hough_lines_do_not_exhaust_the_plausible_candidate_budget(self):
         duplicates = np.tile(np.array([[[80, 350, 390, 70]]], np.int32), (600, 1, 1))
-        with patch('app.cross_out_detection.cv2.HoughLinesP', return_value=duplicates):
+        with (patch('app.cross_out_detection.cv2.HoughLinesP', return_value=duplicates),
+              patch('app.cross_out_detection.stroke_appearance', wraps=stroke_appearance) as measured):
             result = self.detect(marked())
+        self.assertLess(measured.call_count, 10, 'Repeated identical geometry must reuse its measured profile')
         self.assertEqual(result.state, Evidence.PRESENT)
         self.assertEqual(sum(item['state'] == 'present' for item in result.detections), 1)
 
@@ -183,7 +188,7 @@ class CrossOutServiceTests(unittest.TestCase):
     def test_no_model_or_reference_required_and_second_page_is_inspected(self):
         service = self.service()
         with patch('app.visual_validation.OnnxDetector', side_effect=AssertionError('ONNX must not load')):
-            result = service.inspect([page(), marked()])
+            result = service.inspect([page(), document()])
         self.assertEqual(result.cross_out, Evidence.PRESENT)
         self.assertEqual(result.signature, Evidence.UNCERTAIN)
         self.assertEqual(result.pages_checked, 2)
@@ -208,7 +213,7 @@ class CrossOutServiceTests(unittest.TestCase):
         service = VisualValidationService(Settings(visual_backend="onnx", visual_manifest_path=""))
         self.assertEqual(service.inspect([marked()]).cross_out, Evidence.ERROR)
 
-    def test_original_coordinate_evidence_and_signature_not_checked_are_reported(self):
+    def test_original_coordinate_evidence_and_unknown_signature_references_are_reported(self):
         observer = Diagnostics()
         token = current.set(observer)
         try:
@@ -217,8 +222,8 @@ class CrossOutServiceTests(unittest.TestCase):
             current.reset(token)
         self.assertEqual(observer.model['method'], 'opencv_crossout')
         self.assertEqual(len(observer.pages), 2)
-        self.assertEqual(observer.pages[0]['customer_signature'], 'not_checked')
-        self.assertEqual(observer.pages[0]['reference_state'], 'not_checked')
+        self.assertEqual(observer.pages[0]['customer_signature'], 'uncertain')
+        self.assertEqual(observer.pages[0]['reference_state'], 'not_configured')
         self.assertTrue(observer.pages[0]['detections'])
         self.assertEqual(observer.pages[1]['cross_out'], 'absent')
 
@@ -227,7 +232,7 @@ class CrossOutServiceTests(unittest.TestCase):
         # OCR text/quality; no Paddle download, customer data, DB or external calls.
         service = self.service()
         files = {'mykad_front': ('front.png', cv2.imencode('.png', page())[1].tobytes(), 'image/png'),
-                 'mykad_back': ('back.png', cv2.imencode('.png', marked())[1].tobytes(), 'image/png')}
+                 'mykad_back': ('back.png', cv2.imencode('.png', document())[1].tobytes(), 'image/png')}
         with (patch.object(main, 'visual_service', service),
               patch.object(main.settings, 'api_key', ''),
               patch.object(main.ocr_service, 'recognize', side_effect=[FRONT, BACK, FRONT, BACK]),
@@ -244,8 +249,9 @@ class CrossOutServiceTests(unittest.TestCase):
         self.assertEqual(normal['extracted_document_number'], '900101-10-1234')
         self.assertEqual(diagnostics['pages_checked'], 2)
         self.assertEqual(diagnostics['checks']['cross_out']['state'], 'present')
-        self.assertEqual(diagnostics['checks']['customer_signature']['state'], 'not_checked')
-        self.assertEqual(diagnostics['checks']['embedded_signature']['state'], 'not_checked')
+        self.assertEqual(diagnostics['checks']['customer_signature']['state'], 'uncertain')
+        self.assertEqual(diagnostics['checks']['embedded_signature']['state'], 'informational')
+        self.assertIn('not required', diagnostics['checks']['embedded_signature']['reason'])
         self.assertEqual(diagnostics['pages'][1]['cross_out'], 'present')
 
     def test_reported_name_and_dense_card_case_through_existing_endpoint_stays_unverified(self):
@@ -253,7 +259,7 @@ class CrossOutServiceTests(unittest.TestCase):
                  'OR', 'AZWANITA BINTI', 'BAHARUDIN', 'GDWKAMPUNGBAYANGAN', '8000OKENINGAU', 'SABAH']
         front = [OCRLine(text=text, confidence=.83 if text == 'OR' else .99) for text in texts]
         files = {'mykad_front': ('front.png', cv2.imencode('.png', dense_card())[1].tobytes(), 'image/png'),
-                 'mykad_back': ('back.png', cv2.imencode('.png', marked())[1].tobytes(), 'image/png')}
+                 'mykad_back': ('back.png', cv2.imencode('.png', document())[1].tobytes(), 'image/png')}
         with (patch.object(main, 'visual_service', self.service()),
               patch.object(main.settings, 'api_key', ''),
               patch.object(main.ocr_service, 'recognize', side_effect=[front, BACK]),
@@ -261,13 +267,15 @@ class CrossOutServiceTests(unittest.TestCase):
             body = TestClient(main.app).post('/api/verify-document', data={'document_type': 'mykad'},
                 files=files, headers={'X-OCR-Diagnostics': '1'}).json()
         self.assertFalse(body['verified'])
-        self.assertEqual(body['status'], 'MANUAL_REVIEW')
+        # Supported document exclusions establish missing external ink here;
+        # retain the existing mandatory-signature rejection mechanism.
+        self.assertEqual(body['status'], 'INVALID_DOCUMENT')
         self.assertEqual(body['extracted_name'], 'AZWANITA BINTI BAHARUDIN')
         self.assertEqual(body['extracted_document_number'], '900101-10-1234')
         self.assertEqual(body['diagnostics']['pages_checked'], 2)
-        self.assertEqual(body['diagnostics']['model']['release_id'], 'opencv-crossout-v3')
+        self.assertEqual(body['diagnostics']['model']['release_id'], OpenCVCrossOutDetector.release_id)
         self.assertTrue(all(item['cross_out'] == 'present' for item in body['diagnostics']['pages']))
-        self.assertEqual(body['diagnostics']['checks']['customer_signature']['state'], 'not_checked')
+        self.assertEqual(body['diagnostics']['checks']['customer_signature']['state'], 'absent')
 
     def test_missing_ambiguous_and_failed_cross_out_use_existing_rejection_statuses(self):
         ambiguous = page()
@@ -292,12 +300,12 @@ class CrossOutServiceTests(unittest.TestCase):
                 self.assertFalse(response['verified'])
                 self.assertEqual(response['status'], expected)
                 self.assertEqual(response['diagnostics']['checks']['cross_out']['state'], state)
-                self.assertEqual(response['diagnostics']['checks']['customer_signature']['state'], 'not_checked')
+                self.assertEqual(response['diagnostics']['checks']['customer_signature']['state'], 'uncertain')
 
     def test_real_two_page_pdf_rendering_inspects_mark_on_second_page(self):
         pdf = BytesIO()
         Image.fromarray(page()).save(pdf, format='PDF', save_all=True,
-                                      append_images=[Image.fromarray(marked())])
+                                      append_images=[Image.fromarray(document())])
         with (patch.object(main, 'visual_service', self.service()),
               patch.object(main.settings, 'api_key', ''),
               patch.object(main.ocr_service, 'recognize', side_effect=[FRONT, BACK]),

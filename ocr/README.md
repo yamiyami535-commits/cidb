@@ -53,11 +53,27 @@ Database schemas, result storage, and status mappings are unchanged. The separat
 ## Routes used by the worker
 
 - `POST /api/verify-cancellation-form-pdf` — one-page PDF.
-- `POST /api/verify-mykad-pdf` — one-page form or two-page MyKad PDF, front then back.
+- `POST /api/verify-mykad-pdf` — one-page MyKad submission (front and back may share the page in either order) or two-page MyKad PDF, front then back.
 - `POST /api/verify-mykad-image` — one MyKad image.
 - `POST /api/verify-document` — `document_type=mykad` with `mykad_front` and `mykad_back`, or `document_type=passport` with `passport_image`.
 
 Every route accepts multipart form data and requires `X-API-Key` when the service has `API_KEY` configured. The portal worker downloads files from CLOG and sends them to these routes. Do not send real customer documents to a public test instance or include full NRICs in logs.
+
+For a combined one-page ID scan, select **MyKad PDF (one or two pages)** on the
+testing page. The one-page MyKad path groups OCR text by supported card regions
+in Paddle's processed coordinate frame, then restores reading order using text
+orientation. It extracts identity only from a unique front and checks a second
+card independently as a back. Unknown regions or ambiguous orientation remain
+manual review. The full original page still supplies cross-out and external
+signature evidence. This uses one Paddle inference; cancellation-form handling,
+separate-image uploads and the two-page path retain their existing behaviour.
+
+Embedded-signature presence is not required. All internal ID/passport marks are
+ineligible as customer signatures. Clean references and embedded annotations
+are optional; unresolved document exclusion coverage remains fail-closed.
+Automatic approval is enabled when all mandatory checks pass. Uncertain document
+boundaries, incomplete inspection and processing failures still block approval.
+Successful responses consistently return `verified=true` and `status=VERIFIED`.
 
 ## Local request example
 

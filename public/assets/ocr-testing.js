@@ -27,14 +27,27 @@
   }
   function showPage(page) {
     const section = node('section', undefined, 'ocr-page');
-    section.append(node('h4', 'Page ' + page.page), node('p', 'Visual inspection: ' + title(page.visual_state || 'not_checked') + '. Reference: ' + title(page.reference_state || 'not_checked') + '.', 'ocr-muted'));
+    section.append(node('h4', 'Page ' + page.page), node('p', 'Visual inspection: ' + title(page.visual_state || 'not_checked') +
+      (page.signature_layout ? '. Signature layout guidance: ' + title(page.signature_layout.state) + '. Optional clean ID image references: ' + title(page.signature_layout.id_reference_state) : '. Reference: ' + title(page.reference_state || 'not_checked')) + '.', 'ocr-muted'));
+    const areas = page.signature_areas || [];
+    if (page.signature_layout) {
+      section.append(node('p', 'Grey outlines exclude document surfaces. Dashed teal areas show search context, not proof of a signature. Candidate boxes show the separately assessed ink. No fixed signature position or shape is required.', 'ocr-muted'));
+      const guidance = node('details'); guidance.className='ocr-signature-areas';
+      guidance.append(node('summary', `Signature search areas (${areas.length})`));
+      for (const area of areas) guidance.append(node('p', `${title(area.basis)}: ${area.reason} [${(area.box || []).map(Math.round).join(', ')}]`));
+      section.append(guidance);
+    }
     if (page.visual_reason) section.append(node('p',page.visual_reason));
     for (const reason of page.cross_out_reasons || []) section.append(node('p', reason));
     const detections = page.detections || [];
-    const ruleEvidence = detections.some(item => Array.isArray(item.line) && !Number.isFinite(item.score));
+    const ruleEvidence = detections.some(item => !Number.isFinite(item.score));
     // Presentation cap only: the service evaluates all candidates before deciding.
-    const displayed = ruleEvidence ? detections.filter(item => item.display !== false)
-      .sort((a,b) => Number(b.state === 'present') - Number(a.state === 'present')).slice(0,6) : detections;
+    const ordered = items => items.filter(item => item.display !== false)
+      .sort((a,b) => Number(b.state === 'present') - Number(a.state === 'present')).slice(0,6);
+    // Signature evidence has a separate display allowance; it must not disappear
+    // behind the existing cross-out candidates. Cross-out selection is unchanged.
+    const displayed = ruleEvidence ? [...ordered(detections.filter(item => item.label === 'cross_out')),
+      ...ordered(detections.filter(item => item.label !== 'cross_out'))] : detections;
     const hidden = detections.filter(item => !displayed.includes(item));
     if (ruleEvidence) section.append(node('p', `Showing ${displayed.length} meaningful stroke candidates; ${hidden.length} other candidates are available below. Numbers match the overlay.`, 'ocr-muted'));
     displayed.forEach((item,index) => {
@@ -58,8 +71,16 @@
           if (!Array.isArray(rect) || rect.length !== 4 || !rect.every(Number.isFinite)) return;
           const [x1,y1,x2,y2] = rect; ctx.strokeStyle=color; ctx.lineWidth=2; ctx.setLineDash(dashed ? [6,4] : []);
           ctx.strokeRect(x1*sx,y1*sy,(x2-x1)*sx,(y2-y1)*sy); ctx.font='13px sans-serif';
-          const y=Math.max(15,y1*sy); const w=ctx.measureText(label).width+8; ctx.fillStyle='white'; ctx.fillRect(x1*sx,y-15,w,17); ctx.fillStyle=color; ctx.fillText(label,x1*sx+4,y-2);
+          const y=Math.max(15,Math.min(canvas.height-2,y1*sy)); const w=ctx.measureText(label).width+8;
+          const x=Math.max(0,Math.min(canvas.width-w,x1*sx)); ctx.fillStyle='white'; ctx.fillRect(x,y-15,w,17); ctx.fillStyle=color; ctx.fillText(label,x+4,y-2);
         }
+        for (const region of page.signature_document_regions || []) {
+          const polygon=region.polygon;
+          if (!Array.isArray(polygon) || polygon.length < 3 || !polygon.every(p => Array.isArray(p) && p.length === 2 && p.every(Number.isFinite))) continue;
+          ctx.strokeStyle='#667580'; ctx.lineWidth=1; ctx.setLineDash([4,4]); ctx.beginPath();
+          polygon.forEach(([x,y],index) => index ? ctx.lineTo(x*sx,y*sy) : ctx.moveTo(x*sx,y*sy)); ctx.closePath(); ctx.stroke();
+        }
+        for (const area of areas.filter(item => item.display === true)) box(area.box,area.basis === 'label_and_rule' ? 'Possible form field (hint)' : 'Signature search context (hint)','#147e82',true);
         for (const [index,item] of displayed.entries()) {
           const color = item.state === 'uncertain' ? '#946000' : item.label === 'customer_signature' ? '#087a49' : item.label === 'embedded_signature' ? '#b43346' : '#1256a3';
           const evidence = Number.isFinite(item.score) ? Math.round(item.score*100) + '%' : title(item.state || 'candidate') + ' (rule evidence)';
@@ -75,7 +96,7 @@
       };
       image.src=page.preview;
     }
-    const detail = node('details'); detail.append(node('summary','Recognised text and confidence'), node('pre',(page.ocr_lines || []).map(line => `${Math.round(line.confidence*100)}%  ${line.text}`).join('\n') || 'OCR text not available for this page.')); section.append(detail);
+    const detail = node('details'); detail.append(node('summary','Recognised text and confidence'), node('pre',(page.ocr_lines || []).map(line => `${Math.round(line.confidence*100)}%  ${line.text}${line.layout_name_text ? ' [layout spacing: '+line.layout_name_text+']' : ''}`).join('\n') || 'OCR text not available for this page.')); section.append(detail);
     byId('ocr-pages').append(section);
   }
   function show(body) {
@@ -89,6 +110,8 @@
     notice.textContent='This service response did not include diagnostic evidence. Detection results cannot be inferred from the overall status.';
     if (diagnostics) {
       byId('ocr-metadata').textContent=`Processing: ${diagnostics.processing_ms} ms · Pages visually checked: ${diagnostics.pages_checked} · Visual method: ${diagnostics.model?.release_id || 'Unavailable / not checked'}`;
+      if (diagnostics.timings_ms) byId('ocr-metadata').append(node('span', ' · Stage times (ms): '+Object.entries(diagnostics.timings_ms).map(([stage,ms]) => `${title(stage)} ${ms}`).join(' · ')));
+      if (diagnostics.model?.signature_release_id) byId('ocr-metadata').append(node('span', ' · Signature method: '+diagnostics.model.signature_release_id+(diagnostics.model.approval_ready === true ? ' · Automatic approval enabled when all checks pass' : ' · Automatic approval withheld')));
       for (const [key, check] of Object.entries(diagnostics.checks || {})) {
         const row=node('tr'); const state=node('td',title(check.state),'ocr-state'); state.dataset.state=check.state;
         const reason = check.reason + (check.evidence?.length ? ' ' + check.evidence.map(line => line.text).join(' | ') : '');

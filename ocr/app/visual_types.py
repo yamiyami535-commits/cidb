@@ -22,6 +22,8 @@ class VisualResult:
     cross_out: Evidence
     signature: Evidence
     pages_checked: int
+    # Internal readiness gate; complete coverage is required, not just candidates.
+    approval_ready: bool = True
 
 
 def combine_evidence(values: list[Evidence]) -> Evidence:

@@ -18,7 +18,7 @@ class ReferenceSpec(BaseModel):
     image: str
     sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
     # Normalized [x1,y1,x2,y2] boxes on the unmarked reference card.
-    embedded_signatures: list[tuple[float, float, float, float]]
+    embedded_signatures: list[tuple[float, float, float, float]] = Field(default_factory=list)
 
 
 def checked_asset(root: Path, name: str, digest: str) -> Path:
@@ -50,8 +50,6 @@ class DocumentReferences:
             for x1, y1, x2, y2 in spec.embedded_signatures:
                 if not (0 <= x1 < x2 <= 1 and 0 <= y1 < y2 <= 1):
                     raise ValueError("Invalid embedded-signature reference box.")
-            if spec.kind == "mykad_back" and not spec.embedded_signatures:
-                raise ValueError("MyKad back references must locate the embedded signature.")
             path = checked_asset(root, spec.image, spec.sha256)
             image = cv2.imdecode(np.frombuffer(path.read_bytes(), np.uint8), cv2.IMREAD_COLOR)
             if image is None:

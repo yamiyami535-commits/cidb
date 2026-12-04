@@ -63,7 +63,7 @@ class PdfInputTests(unittest.TestCase):
             render_mykad_pdf_pages(build_pdf(1))
 
     def test_generic_renderer_rejects_more_than_two_pages(self):
-        with self.assertRaisesRegex(PdfInputError, "one cancellation-form page"):
+        with self.assertRaisesRegex(PdfInputError, "one or two pages"):
             render_pdf_pages(build_pdf(3))
 
     def test_rejects_non_pdf(self):

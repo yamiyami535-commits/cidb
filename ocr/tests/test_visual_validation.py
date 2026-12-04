@@ -43,7 +43,7 @@ class VisualPolicyTests(unittest.TestCase):
         self.image = np.zeros((600, 800, 3), np.uint8)
         self.card = Detection("mykad_back", .99, (50, 50, 700, 500))
         self.cross = Detection("cross_out", .99, (100, 80, 600, 120))
-        self.signature = Detection("customer_signature", .99, (200, 300, 350, 360))
+        self.signature = Detection("customer_signature", .99, (200, 520, 350, 580))
         self.references = Mock()
         self.references.match.return_value = [(400, 250, 550, 320)]
 
@@ -64,6 +64,12 @@ class VisualPolicyTests(unittest.TestCase):
     def test_added_signature_in_margin_can_pass(self):
         margin = Detection("customer_signature", .99, (10, 520, 120, 580))
         self.assertEqual(self.evaluate([self.card, self.cross, margin])[1], Evidence.PRESENT)
+
+    def test_any_internal_mark_is_excluded_without_embedded_annotations(self):
+        self.references.match.return_value = []
+        internal = Detection('customer_signature', .99, (200, 300, 350, 360))
+        self.assertEqual(self.evaluate([self.card, self.cross, internal])[1], Evidence.UNCERTAIN)
+        self.assertEqual(self.evaluate([self.card, self.cross, self.signature])[1], Evidence.PRESENT)
 
     def test_unknown_layout_and_low_confidence_cannot_pass(self):
         self.references.match.return_value = None

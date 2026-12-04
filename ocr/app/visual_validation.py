@@ -3,8 +3,8 @@
 The package contract is a custom-trained PaddleDetection PicoDet export WITH
 postprocessing: RGB Resize/Normalize/Permute inputs and original-image xyxy
 boxes [class_id, score, x1, y1, x2, y2]. Raw detector heads are not accepted.
-The explicitly selected opencv_crossout backend provides stage-one stroke
-evidence only. It never supplies affirmative customer-signature evidence.
+The opencv_crossout backend preserves its stroke detector and external-signature
+evidence. Approval requires complete inspection and supported ID exclusions.
 """
 import json
 import logging
@@ -18,7 +18,9 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from .config import settings
 from .cross_out_detection import OpenCVCrossOutDetector, check_deadline
-from .diagnostics import current as current_diagnostics
+from .diagnostics import current as current_diagnostics, measure
+from .signature_detection import OpenCVSignatureDetector
+from .signature_references import SignatureReferences
 from .document_references import DocumentReferences, ReferenceSpec, checked_asset
 from .visual_types import Detection, Evidence, VisualResult, combine_evidence, intersection_fraction
 
@@ -189,6 +191,7 @@ def evaluate_page(image, detections, references, threshold, deadline, details=No
     for candidate in candidates:
         # Do not automatically count the same stroke as both mandatory marks.
         overlaps = any(intersection_fraction(candidate.box, box) > .05 for box in printed + printed_regions)
+        inside_document = any(intersection_fraction(candidate.box, item.box) > 0 for item in documents)
         same_cross = any(min(intersection_fraction(candidate.box, item.box),
                              intersection_fraction(item.box, candidate.box)) > .8 for item in crosses)
         if details is not None:
@@ -199,10 +202,12 @@ def evaluate_page(image, detections, references, threshold, deadline, details=No
                 reasons.append("One or more ID layouts could not be matched to a reference.")
             if overlaps:
                 reasons.append("Candidate overlaps an embedded signature or expected reference region.")
+            if inside_document:
+                reasons.append("Candidate intersects an ID/passport; only separately provided external signatures are eligible.")
             if same_cross:
                 reasons.append("Candidate overlaps the cross-out; the same stroke cannot satisfy both requirements.")
             details["signature_reasons"].extend(reasons or ["Customer-added candidate accepted after reference exclusions."])
-        if candidate.score >= threshold and layouts_known and not overlaps and not same_cross:
+        if candidate.score >= threshold and layouts_known and not overlaps and not inside_document and not same_cross:
             return cross, Evidence.PRESENT
         uncertain = True
     return cross, Evidence.UNCERTAIN if uncertain else Evidence.ABSENT
@@ -212,6 +217,7 @@ class VisualValidationService:
     def __init__(self, config=settings):
         self.config = config
         self.detector = None
+        self.signature_detector = OpenCVSignatureDetector()
         self._attempted = False
         self._lock = Lock()
 
@@ -223,6 +229,13 @@ class VisualValidationService:
             try:
                 if self.config.visual_backend == "opencv_crossout":
                     self.detector = OpenCVCrossOutDetector()
+                    if self.config.signature_reference_manifest_path:
+                        try:
+                            references = SignatureReferences(self.config.signature_reference_manifest_path)
+                            self.signature_detector = OpenCVSignatureDetector(references)
+                        except Exception as error:
+                            self.signature_detector = OpenCVSignatureDetector(reference_issue='Configured ID reference images could not be loaded; signature origin remains unconfirmed.', reference_error=True)
+                            logger.error('Signature references unavailable (%s).', type(error).__name__)
                     return
                 if not self.config.visual_manifest_path:
                     raise ValueError("VISUAL_MANIFEST_PATH is not configured.")
@@ -295,13 +308,16 @@ class VisualValidationService:
             return VisualResult(Evidence.ERROR, Evidence.ERROR, checked)
 
     def _inspect_cross_out(self, images) -> VisualResult:
-        """Same page/decision interface, deliberately no signature implementation."""
+        """Frozen cross-out path plus separately budgeted signature observations."""
         observer = current_diagnostics.get()
         if observer is not None:
             observer.model = {"release_id": OpenCVCrossOutDetector.release_id,
-                              "method": "opencv_crossout", "capabilities": ["cross_out"],
-                              "evaluation_id": "synthetic-tests-only; real-document accuracy not established"}
+                              "method": "opencv_crossout", "capabilities": ["cross_out", "customer_signature"],
+                              "signature_release_id": OpenCVSignatureDetector.release_id,
+                              "approval_ready": False,
+                              "evaluation_id": "opencv-v6-signature-v4-approval-enabled"}
         checked, crosses = 0, []
+        cross_results = []
         deadline = monotonic() + self.config.visual_timeout_seconds
         try:
             if self.detector is None or not images:
@@ -315,16 +331,57 @@ class VisualValidationService:
                                    cross_out_reasons=result.reasons, detections=result.detections,
                                    customer_signature="not_checked", embedded_signature="not_checked",
                                    reference_state="not_checked", reference_regions=[],
-                                   visual_reason="Stage one checks cross-out strokes only. Signature verification is not implemented in this backend; automatic approval is withheld.")
+                                   visual_reason="Cross-out inspection completed; signature inspection has not completed. Automatic approval is withheld.")
                 crosses.append(result.state)
+                cross_results.append(result)
                 checked += 1
-            return VisualResult(combine_evidence(crosses), Evidence.UNCERTAIN, checked)
         except Exception as error:
             if observer is not None:
                 for page in observer.pages[checked:]:
                     page.update(visual_state="error", visual_reason="Cross-out inspection failed or could not finish.")
             logger.warning("OpenCV cross-out inspection failed (%s).", type(error).__name__)
-            return VisualResult(Evidence.ERROR, Evidence.UNCERTAIN, checked)
+            return VisualResult(Evidence.ERROR, Evidence.UNCERTAIN, checked, False)
+        # The signature budget cannot consume or alter the established cross-out
+        # budget/results. Every submitted page is inspected, including combined IDs.
+        deadline = monotonic() + self.config.signature_timeout_seconds
+        signatures = []
+        incomplete_signature_coverage = False
+        try:
+            for image, cross_result in zip(images, cross_results):
+                with measure('customer_signature'):
+                    signature = self.signature_detector.detect(image, cross_result.detections, deadline)
+                signatures.append(signature.state)
+                if not signature.inspection_complete or signature.layout.get('state') != 'supported':
+                    incomplete_signature_coverage = True
+                if observer is not None:
+                    details = observer.image(image)
+                    details.update(customer_signature=signature.state.value,
+                        signature_reasons=signature.reasons,
+                        reference_state=signature.reference_state, reference_regions=signature.reference_regions,
+                        signature_document_regions=signature.document_regions,
+                        signature_layout=signature.layout, signature_areas=signature.areas,
+                        embedded_signature=signature.embedded_state,
+                        visual_reason='Cross-out and external-signature evidence inspected. Approval requires all mandatory checks and complete document exclusion coverage.')
+                    details['detections'] = cross_result.detections + signature.detections
+            # One confident external signature is enough. Ambiguous extra ink on
+            # a completely inspected page does not veto it; failures, inspection
+            # limits and unresolved document coverage still fail closed.
+            signature_state = (Evidence.ERROR if Evidence.ERROR in signatures else
+                               Evidence.UNCERTAIN if incomplete_signature_coverage else combine_evidence(signatures))
+            cross_state = combine_evidence(crosses)
+            ready = (not incomplete_signature_coverage and checked == len(images)
+                     and Evidence.ERROR not in (cross_state, signature_state))
+            if observer is not None:
+                observer.model['approval_ready'] = ready
+            return VisualResult(cross_state, signature_state, checked, ready)
+        except Exception as error:
+            if observer is not None:
+                for image in images[len(signatures):]:
+                    observer.image(image).update(customer_signature='error',
+                        signature_reasons=['Signature inspection failed or could not cover the entire submission.'],
+                        visual_reason='Cross-out evidence is preserved; signature inspection failed. Automatic approval is withheld.')
+            logger.warning('OpenCV signature inspection failed (%s).', type(error).__name__)
+            return VisualResult(combine_evidence(crosses), Evidence.ERROR, checked, False)
 
 
 visual_service = VisualValidationService()

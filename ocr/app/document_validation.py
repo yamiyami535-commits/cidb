@@ -78,8 +78,12 @@ def apply_document_validation(response, *, images, extracted_name, extracted_doc
         elif states != (Evidence.PRESENT, Evidence.PRESENT):
             response.status = "MANUAL_REVIEW"
             response.message = "The cross-out or customer-added signature could not be confirmed confidently. Automatic approval was withheld."
+        elif not visual.approval_ready:
+            response.status = "MANUAL_REVIEW"
+            response.message = "Visual inspection is not ready for automatic approval. Complete inspection and document exclusion coverage are required."
         else:
             response.verified = True
+            response.status = "VERIFIED"
             response.message = "Identity, image quality, cross-out and customer-added signature checks passed."
     except Exception:
         response.status = "INTERNAL_ERROR"

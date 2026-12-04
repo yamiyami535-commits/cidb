@@ -3,7 +3,9 @@
 This module does not make approval decisions or retain submitted documents.
 """
 from contextvars import ContextVar
-from time import monotonic
+from contextlib import contextmanager
+from functools import wraps
+from time import perf_counter
 import re
 
 import cv2
@@ -14,9 +16,30 @@ from .watermark_service import encode_image_as_data_url
 current = ContextVar("ocr_diagnostics", default=None)
 
 
+@contextmanager
+def measure(stage):
+    observer = current.get()
+    started = perf_counter()
+    try:
+        yield
+    finally:
+        if observer is not None:
+            observer.timings[stage] = observer.timings.get(stage, 0.) + (perf_counter()-started)*1000
+
+
+def profiled(stage):
+    def decorate(function):
+        @wraps(function)
+        def run(*args, **kwargs):
+            with measure(stage):
+                return function(*args, **kwargs)
+        return run
+    return decorate
+
+
 class Diagnostics:
     def __init__(self):
-        self.started = monotonic()
+        self.started = perf_counter()
         self.pages = []
         self.image_ids = {}
         self.texts = []
@@ -24,6 +47,7 @@ class Diagnostics:
         self.visual = None
         self.model = None
         self.additional_checks = {}
+        self.timings = {}
 
     def image(self, image):
         key = id(image)
@@ -31,17 +55,20 @@ class Diagnostics:
             height, width = image.shape[:2]
             # Bound debug previews; boxes remain in original pixel coordinates.
             scale = min(1, 1000 / max(width, height))
-            preview = cv2.resize(image, (max(1, round(width * scale)), max(1, round(height * scale)))) if scale < 1 else image
+            with measure("evidence_previews"):
+                preview = cv2.resize(image, (max(1, round(width * scale)), max(1, round(height * scale)))) if scale < 1 else image
+                encoded = encode_image_as_data_url(preview)
             self.image_ids[key] = len(self.pages)
             self.pages.append({"page": len(self.pages) + 1, "width": width, "height": height,
-                               "preview": encode_image_as_data_url(preview), "ocr_lines": [],
+                               "preview": encoded, "ocr_lines": [],
                                "visual_state": "not_checked", "detections": [],
                                "reference_regions": [], "reference_state": "not_checked"})
         return self.pages[self.image_ids[key]]
 
     def text(self, lines, image=None):
         self.ocr_ran = True
-        evidence = [{"text": line.text, "confidence": float(line.confidence)} for line in lines]
+        evidence = [{"text": line.text, "confidence": float(line.confidence),
+                     **({"layout_name_text": line.name_text} if getattr(line, "name_text", None) else {})} for line in lines]
         if image is not None:
             self.image(image)["ocr_lines"] = evidence
         self.texts.extend(evidence)
@@ -82,20 +109,34 @@ class Diagnostics:
                      "absent" if embedded else "not_checked")
             checks["embedded_signature"] = check(state, "Detector evidence only. Expected reference regions are shown separately and do not prove a visible signature.")
             if self.model and self.model.get("method") == "opencv_crossout":
-                reason = "Not implemented in the OpenCV cross-out stage. This mandatory signature check cannot pass; automatic approval is withheld."
-                checks["customer_signature"] = check("not_checked", reason)
-                checks["embedded_signature"] = check("not_checked", "Embedded-signature detection and reference matching are not run in this stage.")
+                if 'customer_signature' in self.model.get('capabilities', []):
+                    checks['customer_signature']['reason'] = ' '.join(
+                        f"Page {page['page']}: {reason}" for page in self.pages for reason in page.get('signature_reasons', [])) or checks['customer_signature']['reason']
+                    checks['embedded_signature'] = check('informational', 'Embedded-signature presence and identification are not required. All marks inside supported ID/passport boundaries are excluded from customer-signature evidence. Uncertain boundary coverage still prevents approval.')
+                    ready = self.model.get('approval_ready') is True
+                    checks['visual_release'] = check('approved' if ready else 'not_approved',
+                        'Automatic approval is enabled; all mandatory document and visual checks must still pass.' if ready else
+                        'Visual inspection or document exclusion coverage is incomplete or failed. Automatic approval is withheld.')
+                else:
+                    reason = "Not implemented in the OpenCV cross-out stage. This mandatory signature check cannot pass; automatic approval is withheld."
+                    checks["customer_signature"] = check("not_checked", reason)
+                    checks["embedded_signature"] = check("not_checked", "Embedded-signature detection and reference matching are not run in this stage.")
                 if self.visual["cross_out"] != "error":
                     checks["cross_out"]["reason"] = " ".join(
                         f"Page {page['page']}: {reason}" for page in self.pages for reason in page.get("cross_out_reasons", [])) or checks["cross_out"]["reason"]
         checks["overall"] = check("passed" if response.verified else "failed", response.message)
         return {"checks": checks, "pages": self.pages, "model": self.model,
+                "timings_ms": {key: round(value, 2) for key, value in self.timings.items()},
                 "pages_checked": self.visual["pages_checked"] if self.visual else 0,
-                "processing_ms": round((monotonic() - self.started) * 1000, 1)}
+                "processing_ms": round((perf_counter() - self.started) * 1000, 1)}
 
 
 def attach(response):
     observer = current.get()
     if observer is not None:
-        response.diagnostics = observer.snapshot(response)
+        with measure("evidence_formatting"):
+            response.diagnostics = observer.snapshot(response)
+        response.diagnostics['timings_ms'] = {key: round(value, 2) for key, value in observer.timings.items()}
+        response.diagnostics['timings_ms']['other'] = round(max(0.,
+            (perf_counter()-observer.started)*1000-sum(observer.timings.values())), 2)
     return response

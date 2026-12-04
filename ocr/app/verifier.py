@@ -156,7 +156,11 @@ def _keyword_result(
     score = 0
 
     for keyword, weight in keyword_weights.items():
-        if normalize_text(keyword) in full_text:
+        # Known document phrases may have OCR-inserted or missing spaces. Match
+        # complete alphabetic sequences only; no fuzzy spelling or score change.
+        letters=normalize_text(keyword).replace(' ','')
+        phrase=r"(?<![A-Z0-9])"+r"\s*".join(map(re.escape,letters))+r"(?![A-Z0-9])"
+        if re.search(phrase,full_text):
             matched_keywords.append(keyword)
             score += weight
 

@@ -17,6 +17,9 @@ class Settings(BaseSettings):
 
     # OCR and comparison settings
     min_ocr_confidence: float = 0.55
+    # Full-precision CPU inference; these control execution, not model quality.
+    ocr_enable_mkldnn: bool = True
+    ocr_cpu_threads: int = Field(default=6, ge=1, le=64)
     min_name_similarity: float = 75.0
     manual_review_name_score: float = 60.0
 
@@ -28,6 +31,9 @@ class Settings(BaseSettings):
     visual_timeout_seconds: float = Field(default=10.0, gt=0, le=60)
     visual_tile_size: int = Field(default=1024, ge=256, le=2048)
     visual_max_tiles: int = Field(default=32, ge=1, le=128)
+    # OpenCV external-signature references are independent of ONNX model assets.
+    signature_reference_manifest_path: str = ""
+    signature_timeout_seconds: float = Field(default=10., gt=0, le=60)
 
     # CORS settings
     allowed_origins: str = (

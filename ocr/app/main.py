@@ -49,6 +49,10 @@ from .watermark_service import (
     encode_image_as_data_url,
 )
 
+# Observe the existing response-image path without changing its output/workflow.
+add_cidb_label = diagnostics.profiled("response_images")(add_cidb_label)
+encode_image_as_data_url = diagnostics.profiled("response_images")(encode_image_as_data_url)
+
 
 ALLOWED_CONTENT_TYPES = {
     "image/jpeg",
@@ -355,17 +359,15 @@ async def read_and_validate_image(
     )
 
 
-def run_ocr(decoded_image):
+def run_ocr(decoded_image, *, document_layout=False):
     if diagnostics.current.get() is not None:
         diagnostics.current.get().image(decoded_image)
-    processed_image = preprocess_for_ocr(
-        decoded_image
-    )
+    with diagnostics.measure("ocr_preprocessing"):
+        processed_image = preprocess_for_ocr(decoded_image)
 
     try:
-        lines = ocr_service.recognize(
-            processed_image
-        )
+        lines = (ocr_service.recognize(processed_image, document_layout=True) if document_layout
+                 else ocr_service.recognize(processed_image))
         if diagnostics.current.get() is not None:
             diagnostics.current.get().text(lines, decoded_image)
         return lines
@@ -417,7 +419,7 @@ def extract_label_value(lines, labels: tuple[str, ...], max_lines: int = 1) -> s
 def extraction_result(
     *, images, lines, document_type, images_quality, extracted_name,
     extracted_number, documents=None, processed_images=None,
-    extracted_address=None, success_status="MANUAL_REVIEW",
+    extracted_address=None, success_status="VERIFIED",
     failure_status=None, failure_message=None, require_confidence=False,
     include_text=True,
 ):
@@ -615,6 +617,11 @@ async def verify_document(
 
         front_document, extracted_nric = evaluate_mykad_front(front_ocr_lines)
         back_document = evaluate_mykad_back(back_ocr_lines)
+        from .document_retry import retry_mykad_back
+        back_document = retry_mykad_back(
+            back_image, back_ocr_lines, back_document,
+            lambda crop: ocr_service.recognize(preprocess_for_ocr(crop)),
+        )
         all_lines = list(front_ocr_lines) + list(back_ocr_lines)
         failure_status = failure_message = None
         if not back_ocr_lines:
@@ -752,22 +759,23 @@ async def verify_mykad_pdf(
         raise HTTPException(status_code=400, detail=str(error)) from error
 
     if len(rendered_pages) == 1:
+        from .mykad_page import extract_page
         form_image = decode_image(rendered_pages[0])
         form_quality = check_image_quality(form_image)
-        form_ocr_lines = run_ocr(form_image)
-        form_document, extracted_nric = evaluate_mykad_front(form_ocr_lines)
+        form_ocr_lines = run_ocr(form_image, document_layout=True)
+        extracted_name, extracted_nric, documents, layout_passed, layout_reason = extract_page(form_ocr_lines)
         if diagnostics.current.get() is not None:
-            diagnostics.current.get().additional_checks["document_cancellation_form"] = {
-                "state": "passed" if form_document.passed else "failed",
-                "reason": "Document recognition score: " + str(form_document.score),
+            diagnostics.current.get().additional_checks["document_layout"] = {
+                "state": "passed" if layout_passed else "uncertain",
+                "reason": layout_reason,
             }
-        eligible = form_quality.passed and form_document.passed
+        eligible = form_quality.passed and layout_passed
         return extraction_result(
-            images=[form_image], lines=form_ocr_lines, document_type="cancellation_form",
-            images_quality={"cancellation_form": form_quality},
-            extracted_name=extract_document_name(form_ocr_lines), extracted_number=extracted_nric,
+            images=[form_image], lines=form_ocr_lines, document_type="mykad",
+            images_quality={"mykad_image": form_quality}, documents=documents,
+            extracted_name=extracted_name, extracted_number=extracted_nric,
             include_text=False, failure_status=None if eligible else "MANUAL_REVIEW",
-            failure_message=None if eligible else "The image or document could not be confirmed automatically.",
+            failure_message=None if eligible else "The image quality or card layout/recognition could not be confirmed automatically.",
         )
 
     front_bytes, back_bytes = rendered_pages
@@ -791,8 +799,6 @@ async def verify_mykad_pdf(
         passport_image=None,
     )
 
-    if result.status == "VERIFIED":
-        result.status = "MANUAL_REVIEW"
     return result
 
 
